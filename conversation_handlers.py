@@ -346,7 +346,7 @@ def respond(
                 "(1-3 short sentences, no filler, stay grounded in the conversation). "
                 'Return JSON: {"body": "...", "cta": "binary|open_ended|none", "rationale": "..."}'
             )
-            raw = generate_text(prompt, system=system, config=config, max_tokens=260, temperature=0.0)
+            raw = generate_text(prompt, system=system, config=config, max_tokens=600, temperature=0.0)
             match = re.search(r"\{[\s\S]*\}", raw)
             if match:
                 parsed = json.loads(match.group())

@@ -9,6 +9,7 @@ Exposes:
 
 from __future__ import annotations
 
+import logging
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -16,6 +17,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from composer import compose_message
 from config import CONFIG
 from conversation_handlers import ConversationState, respond as handle_reply
+from llm_adapters import LAST_LLM_STATUS
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger("sajal_studio.bot")
 
 try:
     from fastapi import FastAPI
@@ -145,12 +153,31 @@ if FastAPI is not None:
         received_at: str
         turn_number: int = 1
 
+    @app.get("/")
+    async def root() -> Dict[str, Any]:
+        return {
+            "service": CONFIG.team_name,
+            "status": "ok",
+            "endpoints": ["/v1/healthz", "/v1/metadata", "/v1/context", "/v1/tick", "/v1/reply"],
+        }
+
+    @app.get("/health")
     @app.get("/v1/healthz")
     async def healthz() -> Dict[str, Any]:
         return {
             "status": "ok",
             "uptime_seconds": int(time.time() - START_TIME),
             "contexts_loaded": STORE.counts(),
+        }
+
+    @app.get("/v1/llm-status")
+    async def llm_status() -> Dict[str, Any]:
+        return {
+            "configured_provider": CONFIG.llm_provider,
+            "effective_provider": CONFIG.effective_provider,
+            "active_model": CONFIG.active_model,
+            "api_key_present": bool(CONFIG.api_key_for(CONFIG.llm_provider)),
+            **LAST_LLM_STATUS,
         }
 
     @app.get("/v1/metadata")

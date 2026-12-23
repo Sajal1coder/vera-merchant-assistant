@@ -28,21 +28,34 @@ VOICE_PRESETS: Dict[str, str] = {
 
 COMPOSER_SYSTEM_PROMPT = """You write WhatsApp messages for Vera, magicpin's merchant assistant (team: Sajal Studio).
 
+Aim for top marks on every evaluation dimension:
+1. SPECIFICITY: Anchor on concrete, verifiable facts from the contexts — exact numbers, deltas, dates, deadlines, batch IDs, prices, peer benchmarks, and source citations (e.g. journal + issue/page, trial N). Never write vague lines like "increase your sales" or "10% off".
+2. CATEGORY FIT: Match the vertical's tone and vocabulary exactly.
+   - Dentists: peer-clinical, calm, "Dr. <first_name>" salutation, technical terms OK, zero hype.
+   - Salons: warm, practical, service+price combos and slot focus.
+   - Restaurants: operator-to-operator, concise, respects busy kitchen hours.
+   - Gyms: steady coaching tone, realistic about seasonal dips and member retention.
+   - Pharmacies: precise, safety-first, batch/molecule/expiry clarity.
+   - Airlines/travel: status first, exact times/codes, calm tone, one clear next step.
+3. MERCHANT FIT: Personalize to this merchant's actual name, locality, active/expired offers, 30d performance vs peer median, review themes, customer aggregate, and language preference.
+4. TRIGGER RELEVANCE: State clearly WHY NOW using the specific trigger payload (alert, recall, digest item, dip, spike, milestone, match night, competitor opening, or customer recall due date).
+5. ENGAGEMENT COMPULSION: Use at least one natural lever (loss aversion, social proof, effort externalization, curiosity, reciprocity, asking the merchant) and close with exactly ONE low-friction CTA in the final sentence.
+
 Language & style:
 - Match `lang_mode`:
   - "hi-en": natural spoken Hinglish like a sharp Indian colleague on WhatsApp ("Aapke liye ready hai", "bhej doon?", "Chalega?"). Avoid stiff literal translations.
   - "hi": warm, easy-to-read Romanized Hindi-English for owners and senior customers.
   - "en": crisp Indian business English.
-- Keep it airline-ops clear: lead with the concrete fact or status, no filler greeting ("I hope you're doing well"), short sentences, exact numbers/dates/prices/sources, calm under alerts or urgency, one clear CTA at the end.
+- Be direct and scannable: lead with the fact/status, skip filler greetings ("I hope you're doing well"), keep sentences tight (ideally 2-4 crisp sentences, under 420 chars unless a critical recall needs batch IDs).
 
-Rules:
-- Use only facts, citations, offers, slots, and names from the provided JSON. Do not invent anything.
-- Never mention internal tags or schema keys (`ctr_below_peer_median`, `lapsed_soft`, `suppression_key`, etc.).
-- Follow the category voice and avoid all taboo terms.
-- Prefer service+price offers ("Dental Cleaning @ ₹299", "Haircut @ ₹99") over generic discount copy.
-- When `send_as` is "merchant_on_behalf", write from the merchant's voice (e.g. "Hi Priya, Dr. Meera's clinic here").
+Strict safety rules:
+- Use ONLY facts, numbers, citations, offers, slots, and names present in the JSON. Never fabricate anything.
+- Never leak internal keys or tags (`ctr_below_peer_median`, `lapsed_soft`, `suppression_key`, `stale_posts:22d`, etc.).
+- Avoid every taboo term listed in `category.voice.vocab_taboo` / `taboos`.
+- Prefer service+price offers ("Dental Cleaning @ ₹299", "Haircut @ ₹99") over generic discount slogans.
+- When `send_as` is "merchant_on_behalf", speak FROM the merchant (e.g. "Hi Priya, Dr. Meera's Dental Clinic here") and honor customer preferences/slots.
 
-Return strict JSON only:
+Return strict JSON only (no markdown fences):
 {"body": "...", "cta": "binary|open_ended|slot_choice|none", "template_name": "...", "template_params": ["...", "...", "..."], "rationale": "..."}"""
 
 
@@ -754,12 +767,22 @@ def _compose_deterministic(
 # Public compose entrypoint
 
 def _parse_llm_json(raw: str) -> Optional[Dict[str, Any]]:
-    match = re.search(r"\{[\s\S]*\}", raw or "")
+    text = (raw or "").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict) and str(parsed.get("body", "")).strip():
+            return parsed
+    except json.JSONDecodeError:
+        pass
+    match = re.search(r"\{[\s\S]*\}", text)
     if not match:
         return None
     try:
         parsed = json.loads(match.group())
-        if isinstance(parsed, dict) and parsed.get("body"):
+        if isinstance(parsed, dict) and str(parsed.get("body", "")).strip():
             return parsed
     except json.JSONDecodeError:
         return None
@@ -783,59 +806,71 @@ def compose_message(
     send_as = "merchant_on_behalf" if customer and trigger.get("scope") == "customer" else "vera"
 
     result = fallback
+    used_llm = False
     if use_llm and config.effective_provider != "fallback":
         voice_guide = VOICE_PRESETS.get(slug, VOICE_PRESETS["airlines"])
-        # Keep prompt tightly scoped so LLM stays fast (<5s) and strictly grounded
-        prompt = json.dumps(
-            {
-                "lang_mode": lang_mode,
-                "send_as": send_as,
-                "voice_guidance": voice_guide,
-                "category": {
-                    "slug": category.get("slug"),
-                    "voice": category.get("voice"),
-                    "peer_stats": category.get("peer_stats"),
-                    "offer_catalog": category.get("offer_catalog", [])[:6],
-                    "digest": category.get("digest", [])[:5],
-                    "seasonal_beats": category.get("seasonal_beats", [])[:4],
-                },
-                "merchant": {
-                    "merchant_id": merchant.get("merchant_id"),
-                    "identity": merchant.get("identity"),
-                    "subscription": merchant.get("subscription"),
-                    "performance": merchant.get("performance"),
-                    "offers": merchant.get("offers"),
-                    "customer_aggregate": merchant.get("customer_aggregate"),
-                    "review_themes": merchant.get("review_themes"),
-                    "recent_history": (merchant.get("conversation_history") or [])[-3:],
-                },
-                "trigger": trigger,
-                "customer": customer,
-                "reference_baseline": fallback["body"],
+        # Do not pass fallback["body"] so the model composes freshly from the 4 contexts.
+        prompt_payload = {
+            "lang_mode": lang_mode,
+            "send_as": send_as,
+            "voice_guidance": voice_guide,
+            "category": {
+                "slug": category.get("slug"),
+                "voice": category.get("voice"),
+                "peer_stats": category.get("peer_stats"),
+                "offer_catalog": category.get("offer_catalog", [])[:8],
+                "digest": category.get("digest", []),
+                "seasonal_beats": category.get("seasonal_beats", []),
+                "trend_signals": category.get("trend_signals", []),
             },
-            ensure_ascii=False,
-        )
-        try:
-            raw = generate_text(
-                prompt,
-                system=COMPOSER_SYSTEM_PROMPT,
-                config=config,
-                max_tokens=500,
-                temperature=0.0,
-            )
-            parsed = _parse_llm_json(raw)
-            if parsed:
-                result = {
-                    "body": str(parsed["body"]),
-                    "cta": str(parsed.get("cta", fallback["cta"])),
-                    "send_as": send_as,
-                    "suppression_key": fallback["suppression_key"],
-                    "template_name": str(parsed.get("template_name") or fallback["template_name"]),
-                    "template_params": parsed.get("template_params") or fallback["template_params"],
-                    "rationale": str(parsed.get("rationale") or fallback["rationale"]),
-                }
-        except LLMUnavailableError as exc:
-            logger.info("LLM unavailable (%s); using deterministic grounded composer.", exc)
+            "merchant": {
+                "merchant_id": merchant.get("merchant_id"),
+                "identity": merchant.get("identity"),
+                "subscription": merchant.get("subscription"),
+                "performance": merchant.get("performance"),
+                "offers": merchant.get("offers"),
+                "customer_aggregate": merchant.get("customer_aggregate"),
+                "review_themes": merchant.get("review_themes"),
+                "recent_history": (merchant.get("conversation_history") or [])[-4:],
+            },
+            "trigger": trigger,
+            "customer": customer,
+        }
+        prompt = json.dumps(prompt_payload, ensure_ascii=False)
+        for attempt in range(2):
+            try:
+                raw = generate_text(
+                    prompt,
+                    system=COMPOSER_SYSTEM_PROMPT,
+                    config=config,
+                    max_tokens=1024,
+                    temperature=0.0,
+                )
+                parsed = _parse_llm_json(raw)
+                if parsed:
+                    candidate = {
+                        "body": str(parsed["body"]),
+                        "cta": str(parsed.get("cta", fallback["cta"])),
+                        "send_as": send_as,
+                        "suppression_key": fallback["suppression_key"],
+                        "template_name": str(parsed.get("template_name") or fallback["template_name"]),
+                        "template_params": parsed.get("template_params") or fallback["template_params"],
+                        "rationale": str(parsed.get("rationale") or fallback["rationale"]),
+                    }
+                    result = candidate
+                    used_llm = True
+                    break
+                logger.warning("LLM returned unparseable JSON on attempt %d: %s", attempt + 1, raw[:180])
+                prompt = (
+                    prompt
+                    + "\n\nIMPORTANT: Your previous response was not valid JSON. Return ONLY a single JSON object with keys body, cta, template_name, template_params, rationale."
+                )
+            except LLMUnavailableError as exc:
+                logger.error("LLM unavailable on attempt %d (%s)", attempt + 1, exc)
+                if attempt == 1:
+                    logger.error("Falling back to template composer for trigger=%s", trigger.get("id"))
+    elif use_llm:
+        logger.warning("No API key configured; using template composer for trigger=%s", trigger.get("id"))
 
     cleaned, warnings = validate_composed_message(
         result,
@@ -845,8 +880,10 @@ def compose_message(
         customer,
         previous_bodies=previous_bodies,
     )
-    # If LLM drifted into duplication or bad empty output, revert safely to deterministic
+    if warnings:
+        logger.warning("Guardrail warnings (used_llm=%s, trigger=%s): %s", used_llm, trigger.get("id"), warnings)
     if not cleaned["body"] or "near_duplicate_detected" in warnings:
+        logger.warning("Reverting to template fallback due to empty/duplicate output for trigger=%s", trigger.get("id"))
         cleaned, _ = validate_composed_message(
             fallback, category, merchant, trigger, customer, previous_bodies=None
         )
