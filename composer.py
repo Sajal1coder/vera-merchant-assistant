@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from config import CONFIG, BotConfig
@@ -335,10 +336,12 @@ def _compose_deterministic(
                 "salons": "client",
                 "restaurants": "customer",
             }.get(slug_l, "customer")
-            # Pull percentage insight only if not already stated in the title
-            pct_match = re.search(r"\b\d{1,3}%", summary) if not re.search(r"\b\d{1,3}%", title) else None
+            pct_phrase = None
+            if not re.search(r"\b\d{1,3}%", title):
+                m_phrase = re.search(r"\b\d{1,3}%(?:\s+[a-zA-Z]+){0,3}", summary)
+                pct_phrase = m_phrase.group(0).strip() if m_phrase else None
             metric_note = f"{trial_n:,}-patient trial" if isinstance(trial_n, int) else ""
-            pct_note = f" ({pct_match.group(0)} impact)" if pct_match else ""
+            pct_note = f" ({pct_phrase})" if pct_phrase else ""
             high_risk = cust_agg.get("high_risk_adult_count")
             cohort_link = (
                 f" Yeh aapke {high_risk} high-risk adult patients ke liye relevant hai."
@@ -798,6 +801,7 @@ def compose_message(
     config: BotConfig = CONFIG,
     previous_bodies: Optional[List[str]] = None,
     use_llm: bool = True,
+    deadline: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Compose from the 4 contexts via Gemini (if configured), with template fallback."""
     fallback = _compose_deterministic(category, merchant, trigger, customer)
@@ -838,6 +842,9 @@ def compose_message(
         }
         prompt = json.dumps(prompt_payload, ensure_ascii=False)
         for attempt in range(2):
+            if deadline is not None and (deadline - time.time()) < 2.0:
+                logger.warning("Skipping LLM attempt for trigger=%s due to tick budget", trigger.get("id"))
+                break
             try:
                 raw = generate_text(
                     prompt,
@@ -845,6 +852,7 @@ def compose_message(
                     config=config,
                     max_tokens=1024,
                     temperature=0.0,
+                    deadline=deadline,
                 )
                 parsed = _parse_llm_json(raw)
                 if parsed:
@@ -866,9 +874,8 @@ def compose_message(
                     + "\n\nIMPORTANT: Your previous response was not valid JSON. Return ONLY a single JSON object with keys body, cta, template_name, template_params, rationale."
                 )
             except LLMUnavailableError as exc:
-                logger.error("LLM unavailable on attempt %d (%s)", attempt + 1, exc)
-                if attempt == 1:
-                    logger.error("Falling back to template composer for trigger=%s", trigger.get("id"))
+                logger.error("LLM unavailable (%s); using template composer for trigger=%s", exc, trigger.get("id"))
+                break
     elif use_llm:
         logger.warning("No API key configured; using template composer for trigger=%s", trigger.get("id"))
 

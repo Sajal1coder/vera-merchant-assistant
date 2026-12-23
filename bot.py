@@ -257,6 +257,8 @@ if FastAPI is not None:
 
         actions: List[Dict[str, Any]] = []
         sent_merchants: Set[str] = set()
+        # Reserve enough margin so /v1/tick always returns well inside the 30s judge timeout.
+        tick_deadline = time.time() + 20.0
 
         for _, tid, trg in candidates:
             if len(actions) >= CONFIG.max_actions_per_tick:
@@ -295,6 +297,7 @@ if FastAPI is not None:
                 customer,
                 config=CONFIG,
                 previous_bodies=STORE.merchant_bot_history.get(merchant_id, []),
+                deadline=tick_deadline,
             )
 
             conv_id = f"conv_{merchant_id}_{tid}"
