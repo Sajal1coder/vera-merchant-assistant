@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from typing import Optional
 from urllib import error as urlerror
@@ -21,7 +22,7 @@ OPENAI_COMPAT_URLS = {
 }
 
 RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
-GEMINI_MODEL_FALLBACKS = ("gemini-2.5-flash", "gemini-2.0-flash")
+GEMINI_MODEL_FALLBACKS = ("gemini-3.8-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite")
 
 # Lightweight runtime status for post-deploy verification (never stores keys or prompts).
 LAST_LLM_STATUS: dict = {
@@ -103,12 +104,10 @@ def _call_gemini_once(
     )
     gen_config: dict = {
         "temperature": temperature,
-        "maxOutputTokens": max(max_tokens, 1024),
+        "maxOutputTokens": max(max_tokens, 1536),
         "responseMimeType": "application/json",
     }
-    # Gemini 2.5 Flash enables thinking tokens by default, which can consume maxOutputTokens
-    # and truncate JSON responses. Setting budget=0 keeps JSON fast and complete.
-    if use_thinking_budget and model.startswith("gemini-2.5"):
+    if use_thinking_budget and (model.startswith("gemini-2.5") or model.startswith("gemini-3")):
         gen_config["thinkingConfig"] = {"thinkingBudget": 0}
 
     payload: dict = {
@@ -129,35 +128,43 @@ def _call_gemini(
     max_tokens: int,
     temperature: float,
     timeout: float,
-) -> str:
+) -> tuple[str, str]:
     models_to_try = [model]
     for alt in GEMINI_MODEL_FALLBACKS:
         if alt not in models_to_try:
             models_to_try.append(alt)
 
     last_err: Optional[Exception] = None
-    for candidate_model in models_to_try:
+    idx = 0
+    while idx < len(models_to_try):
+        candidate_model = models_to_try[idx]
+        idx += 1
         try:
-            return _call_gemini_once(
+            text = _call_gemini_once(
                 prompt, system, candidate_model, api_key, max_tokens, temperature, timeout,
                 use_thinking_budget=True,
             )
+            return text, candidate_model
         except LLMUnavailableError as exc:
             err_text = str(exc)
             last_err = exc
-            # If the endpoint rejects thinkingConfig, retry the same model without it.
-            if "thinkingConfig" in err_text or "thinking_budget" in err_text or "Unknown name" in err_text:
+            # Retry without thinkingConfig if the model doesn't accept that field.
+            if "thinkingConfig" in err_text or "thinking_budget" in err_text or "thinking" in err_text.lower() or "Unknown name" in err_text:
                 logger.warning("Retrying %s without thinkingConfig", candidate_model)
                 try:
-                    return _call_gemini_once(
+                    text = _call_gemini_once(
                         prompt, system, candidate_model, api_key, max_tokens, temperature, timeout,
                         use_thinking_budget=False,
                     )
+                    return text, candidate_model
                 except LLMUnavailableError as retry_exc:
                     last_err = retry_exc
                     err_text = str(retry_exc)
-            # Only fall through to alternate Gemini model names if the requested model wasn't found.
-            if "HTTP 404" in err_text or "not found" in err_text.lower():
+            if "HTTP 404" in err_text or "not found" in err_text.lower() or "no longer available" in err_text.lower():
+                # Honor any replacement model suggested by the API error message.
+                for suggested in re.findall(r"models/(gemini-[a-zA-Z0-9._-]+)", err_text):
+                    if suggested not in models_to_try:
+                        models_to_try.append(suggested)
                 logger.warning("Gemini model %s unavailable (%s); trying next model", candidate_model, err_text)
                 continue
             raise last_err
@@ -265,14 +272,15 @@ def generate_text(
         )
         raise LLMUnavailableError("No API key configured; falling back to templates")
 
-    model = config.llm_model or DEFAULT_MODELS.get(provider, "gemini-2.5-flash")
+    model = config.llm_model or DEFAULT_MODELS.get(provider, "gemini-3.8-flash")
     api_key = config.api_key_for(provider)
     timeout = config.llm_timeout_seconds
     started = time.time()
+    used_model = model
 
     try:
         if provider == "gemini":
-            output = _call_gemini(prompt, system, model, api_key, max_tokens, temperature, timeout)
+            output, used_model = _call_gemini(prompt, system, model, api_key, max_tokens, temperature, timeout)
         elif provider in OPENAI_COMPAT_URLS:
             output = _call_openai_compat(provider, prompt, system, model, api_key, max_tokens, temperature, timeout, config.team_name)
         elif provider == "anthropic":
@@ -286,12 +294,12 @@ def generate_text(
         LAST_LLM_STATUS.update(
             last_source="llm",
             last_provider=provider,
-            last_model=model,
+            last_model=used_model,
             last_latency_ms=latency_ms,
             last_error=None,
             success_count=LAST_LLM_STATUS["success_count"] + 1,
         )
-        logger.info("LLM success provider=%s model=%s latency_ms=%d chars=%d", provider, model, latency_ms, len(output))
+        logger.info("LLM success provider=%s model=%s latency_ms=%d chars=%d", provider, used_model, latency_ms, len(output))
         return output
     except LLMUnavailableError as exc:
         latency_ms = int((time.time() - started) * 1000)

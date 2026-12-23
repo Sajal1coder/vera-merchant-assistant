@@ -2,7 +2,7 @@
 
 **Author:** Sajal Kumar Baranwal (`sajalkumarbaranwal13@gmail.com`)  
 **Team:** Sajal Studio  
-**Model:** Gemini (`gemini-2.5-flash`, `temperature=0.0`) by default; also supports OpenAI, Anthropic, DeepSeek, Groq, OpenRouter, Ollama, and deterministic fallback mode.
+**Model:** Gemini (`gemini-3.8-flash`, `temperature=0.0`) by default; also supports OpenAI, Anthropic, DeepSeek, Groq, OpenRouter, Ollama, and deterministic fallback mode.
 
 ## Approach
 

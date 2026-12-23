@@ -30,7 +30,7 @@ _load_dotenv()
 
 
 DEFAULT_MODELS: Dict[str, str] = {
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.8-flash",
     "openai": "gpt-4o-mini",
     "anthropic": "claude-3-5-sonnet-20241022",
     "deepseek": "deepseek-chat",
