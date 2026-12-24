@@ -10,4 +10,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Ping healthz
-        run: curl -fsS --max-time 60 https://vera-merchant-assistant-osmk.onrender.com/v1/healthz
+        run: curl -fsS --retry 4 --retry-delay 10 --retry-all-errors --max-time 60 https://vera-merchant-assistant-osmk.onrender.com/v1/healthz
